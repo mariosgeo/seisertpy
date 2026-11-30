@@ -27,6 +27,17 @@ z_center = 35.0               # κέντρο διάταξης / ανωμαλία
 anomaly_z_min, anomaly_z_max = 32.8, 37.2
 include_anomaly = True        # False -> ομογενές μοντέλο: μόνο το "φαινόμενο σήραγγας"
 
+# Στόχος στο πλευρικό τοίχωμα της σήραγγας (πλευρά x > 0): None, "resistive" ή "conductive".
+# Η γεωμετρία του υπάρχει ΠΑΝΤΑ στο πλέγμα και στις δύο πλευρές (συμμετρικό πλέγμα),
+# αλλά η αντίσταση του στόχου δίνεται μόνο στην πλευρά x > 0.
+wall_target = None
+wall_target_rho = {"resistive": 1.0e5, "conductive": 1.0}
+wall_angle_deg = 35.0         # τομέας από τη γωνία δαπέδου (-35°) έως +35° (ύψος ~1.7 m)
+wall_thickness = 1.0          # πάχος μέσα στο πέτρωμα (m)
+wall_z_min, wall_z_max = 32.8, 37.2
+
+output_subdir = ""            # υποφάκελος εξόδου (π.χ. "wall_study")
+
 # Γεωμετρικός συντελεστής για τη μετατροπή R -> rhoa:
 #   "analytical": επίπεδος ημιχώρος (ό,τι υποθέτει η 2D αντιστροφή, όπως στο πεδίο)
 #                 -> το φαινόμενο της σήραγγας ΠΑΡΑΜΕΝΕΙ στα δεδομένα
@@ -66,7 +77,9 @@ def _build_half_mesh(elec_abs_x, quality=32):
             plc.createEdge(n1, n2, marker)
 
     n_arc = 30
-    ang = np.linspace(np.pi / 2, start_rad, n_arc)    # από την κορυφή προς τη γωνία δαπέδου
+    wall_rad = np.radians(wall_angle_deg)
+    # από την κορυφή προς τη γωνία δαπέδου, με κόμβο και στη γωνία του στόχου τοιχώματος
+    ang = np.unique(np.r_[np.linspace(np.pi / 2, start_rad, n_arc), wall_rad])[::-1]
 
     # Κόσμος (μισός): κάτω/δεξιά mixed (-2), πάνω επιφάνεια (-1)
     polyline([[0, -W], [W, -W], [W, surface_y]], -2)
@@ -86,6 +99,13 @@ def _build_half_mesh(elec_abs_x, quality=32):
     polyline([[ref_radius * np.cos(a), ref_radius * np.sin(a)] for a in ang]
              + [[0.0, ref_floor_y]], 0)
 
+    # Στόχος τοιχώματος: δακτυλιοειδής τομέας r = R .. R + wall_thickness, γωνίες start_rad .. wall_rad
+    r_w = tunnel_radius + wall_thickness
+    w_ang = ang[ang <= wall_rad + 1e-12]
+    polyline([[tunnel_radius * np.cos(wall_rad), tunnel_radius * np.sin(wall_rad)]]
+             + [[r_w * np.cos(a), r_w * np.sin(a)] for a in w_ang]
+             + [[tunnel_radius * np.cos(start_rad), tunnel_radius * np.sin(start_rad)]], 0)
+
     # Ανωμαλία (μισή) + λεπτό κουτί κάτω από το δάπεδο που τη περιβάλλει
     polyline([[0, anom_top], [2.2, anom_top], [2.2, anom_bot], [0, anom_bot]], 0)
     polyline([[2.2, anom_top], [6.0, anom_top], [6.0, fine_box_bot], [0, fine_box_bot]], 0)
@@ -101,6 +121,10 @@ def _build_half_mesh(elec_abs_x, quality=32):
     plc.addRegionMarker(pg.Pos(0.5, (tunnel_radius + ref_radius) / 2), 2,
                         area=fine_area)                                # Refined rock shell
     plc.addRegionMarker(pg.Pos(1.0, anom_top - 1.5), 3, area=fine_area)  # Anomaly
+    mid_w = (start_rad + wall_rad) / 2
+    plc.addRegionMarker(pg.Pos((tunnel_radius + wall_thickness / 2) * np.cos(mid_w),
+                               (tunnel_radius + wall_thickness / 2) * np.sin(mid_w)), 4,
+                        area=fine_area)                                # Στόχος τοιχώματος
     plc.addHoleMarker(pg.Pos(0.5, 0.0))                                # Σήραγγα (κενό)
 
     return mt.createMesh(plc, quality=quality)
@@ -116,7 +140,8 @@ def _mirror_merge(half):
     for c in half.cells():
         nid = [n.id() for n in c.nodes()]
         m.createCell([ids_r[i] for i in nid], c.marker())
-        m.createCell([ids_l[i] for i in reversed(nid)], c.marker())  # σωστός προσανατολισμός
+        # σωστός προσανατολισμός· ο στόχος τοιχώματος υπάρχει μόνο στην πλευρά x > 0
+        m.createCell([ids_l[i] for i in reversed(nid)], 2 if c.marker() == 4 else c.marker())
     m.createNeighborInfos()
 
     # Δείκτες ορίων: επιφάνεια -1, υπόλοιπα όρια κόσμου -2 (mixed), τοίχωμα σήραγγας 1, εσωτερικά 0
@@ -168,6 +193,10 @@ def build_mesh_3d(mesh_2d=None, z_slices=None):
             z = cell.center().z()
             if z < anomaly_z_min or z > anomaly_z_max:
                 cell.setMarker(1)
+        elif cell.marker() == 4:
+            z = cell.center().z()
+            if z < wall_z_min or z > wall_z_max:
+                cell.setMarker(2)
     # Άκρα του μοντέλου κατά z: mixed BC (η σήραγγα συνεχίζεται)
     mesh_3d.createNeighbourInfos()
     zmin, zmax = z_slices[0], z_slices[-1]
@@ -228,6 +257,7 @@ def get_rhomap():
         [1, 1000.0],                                 # Background rock
         [2, 1000.0],                                 # Refined rock shell
         [3, 10.0 if include_anomaly else 1000.0],    # Conductive anomaly
+        [4, wall_target_rho[wall_target] if wall_target else 1000.0],  # Wall target (x > 0)
     ]
 
 
@@ -236,12 +266,14 @@ def main():
     os.chdir(current_dir)
 
     tag = f"{'anom' if include_anomaly else 'homog'}_{geom_factor[:3]}k"
-    output_dir = current_dir / "simulation_3d_forward_2d_inversion_outputs" / tag
+    if wall_target:
+        tag += f"_wall-{wall_target}"
+    output_dir = current_dir / "simulation_3d_forward_2d_inversion_outputs" / output_subdir / tag
     output_dir.mkdir(parents=True, exist_ok=True)
 
     summary_file_path = output_dir / "inversion_summary_3d_fwd_2d_inv.txt"
     with open(summary_file_path, "w", encoding="utf-8") as f:
-        f.write(f"include_anomaly={include_anomaly}  geom_factor={geom_factor}\n")
+        f.write(f"include_anomaly={include_anomaly}  wall_target={wall_target}  geom_factor={geom_factor}\n")
         f.write("Line_Number\tX_Position(m)\tHomog_rhoa_min/mean/max\tChi2_Misfit\tRMS_Error\n")
         f.write("-" * 80 + "\n")
 
